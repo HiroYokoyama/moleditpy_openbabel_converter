@@ -207,8 +207,44 @@ class TestOpenFileWithOpenBabelFullFlow:
     def _mod(self):
         with mock_optional_imports():
             mod = load_plugin(OBABEL_PATH)
-        mod._read_molecules = lambda path, fmt, parent: list(mod.pybel.readfile(fmt, path))
+        def read(path, fmt, parent):
+            mols = list(mod.pybel.readfile(fmt, path))
+            for mol in mols:
+                mol.coords, mol.dim, mol.smiles = None, 3, None
+            return mols
+
+        mod._read_molecules = read
         return mod
+
+    def test_import_over_unsaved_work_can_be_cancelled(self):
+        mod = self._mod()
+        ctx = make_context()
+        mw = ctx.get_main_window.return_value
+        mw.state_manager.check_unsaved_changes.return_value = False
+        mw.state_manager.has_unsaved_changes = True
+        old = ctx.current_molecule
+        mod.pybel.readfile.return_value = [MagicMock()]
+        mod.Chem.MolFromMolBlock.return_value.GetNumConformers.return_value = 1
+        mod.open_file_with_openbabel("mol.pdb", ctx)
+        assert ctx.current_molecule is old
+        assert mw.state_manager.has_unsaved_changes is True
+        mw.edit_actions_manager.clear_all.assert_not_called()
+
+    def test_import_clears_the_old_document_before_the_new_molecule(self):
+        mod = self._mod()
+        ctx = make_context()
+        mw = ctx.get_main_window.return_value
+        old = ctx.current_molecule
+        seen = []
+        mw.edit_actions_manager.clear_all.side_effect = lambda skip_check: seen.append(
+            (skip_check, ctx.current_molecule is old)
+        )
+        mod.pybel.readfile.return_value = [MagicMock()]
+        mod.Chem.MolFromMolBlock.return_value.GetNumConformers.return_value = 1
+        mod.open_file_with_openbabel("mol.pdb", ctx)
+        assert seen == [(True, True)]
+        assert ctx.current_molecule is not old
+        mw.edit_actions_manager.reset_history.assert_called_once()
 
     def test_no_molecules_in_file_warns(self):
         mod = self._mod()
@@ -237,7 +273,7 @@ class TestOpenFileWithOpenBabelFullFlow:
         mod.open_file_with_openbabel("mol.xyz", ctx)
 
         assert ctx.current_molecule is rd_mol
-        ctx.push_undo_checkpoint.assert_called_once()
+        mw.edit_actions_manager.reset_history.assert_called_once()
         ctx.reset_3d_camera.assert_called_once()
         ctx.enter_3d_viewer_mode.assert_called_once()
         ctx.show_status_message.assert_called_once()
@@ -341,7 +377,7 @@ class TestOpenFileWithOpenBabelFullFlow:
 
         mol0.write.assert_not_called()
         mol1.write.assert_not_called()
-        assert ctx.push_undo_checkpoint.call_count == 0
+        ctx.get_main_window.return_value.edit_actions_manager.clear_all.assert_not_called()
 
     def test_multi_molecule_dialog_cancelled_returns(self):
         mod = self._mod()
@@ -404,7 +440,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         with patch.object(mod.QMessageBox, "warning") as mock_warn:
             mod.export_with_openbabel(ctx)
         mock_warn.assert_called_once()
@@ -424,7 +460,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         with patch.object(mod.QFileDialog, "getSaveFileName", return_value=("", "")):
             with patch.object(mod.QMessageBox, "warning") as mock_warn:
@@ -436,7 +472,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         with patch.object(mod.QFileDialog, "getSaveFileName", return_value=("no_ext_file", "")):
             with patch.object(mod.QMessageBox, "warning") as mock_warn:
@@ -450,7 +486,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         with patch.object(mod.QFileDialog, "getSaveFileName", return_value=("out.pdb", "")):
             with patch.object(mod.QMessageBox, "warning") as mock_warn:
@@ -465,7 +501,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         pybel_mol = MagicMock()
         mod.pybel.readstring.return_value = pybel_mol
@@ -483,7 +519,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         mod.Chem.MolToMolBlock.side_effect = Exception("rdkit failure")
         with patch.object(mod.QFileDialog, "getSaveFileName", return_value=("out.xyz", "")):
@@ -498,7 +534,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         mod.Chem.MolToMolBlock.return_value = "MOLBLOCK"
         mod.pybel.readstring.side_effect = Exception("obabel read failure")
@@ -514,7 +550,7 @@ class TestExportWithOpenBabel:
         ctx = make_context()
         ctx.current_molecule = MagicMock()
         ctx.current_molecule.GetNumAtoms.return_value = 3
-        ctx.current_molecule.GetNumAtoms.return_value = 3
+        ctx.current_molecule.GetNumConformers.return_value = 0
         mod.pybel.outformats = {"xyz": "XYZ format"}
         mod.Chem.MolToMolBlock.return_value = "MOLBLOCK"
         pybel_mol = MagicMock()
@@ -676,6 +712,7 @@ class TestExportExtensionHandling:
             ctx = make_context()
             ctx.current_molecule = MagicMock()
             ctx.current_molecule.GetNumAtoms.return_value = 3
+            ctx.current_molecule.GetNumConformers.return_value = 0
             mod.Chem.MolToMolBlock.return_value = "MOLBLOCK"
             def convert(script, args, parent):
                 Path(args[3]).write_text("converted")

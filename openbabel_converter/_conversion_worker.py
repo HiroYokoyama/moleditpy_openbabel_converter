@@ -29,10 +29,19 @@ if mode == 'import':
         size += len(block.encode('utf-8'))
         if size > 32 * 1024 * 1024:
             raise ValueError('Converted structures exceed 32 MiB; split the file first.')
-        records.append(dict(title=mol.title[:256], formula=mol.formula[:256], block=block))
+        # A MOL block keeps four decimals and, without coordinates, no stereo.
+        coords = [atom.coords for atom in mol.atoms]
+        placed = any(map(any, coords)) or (mol.dim == 3 and len(coords) == 1)
+        smiles = None if placed else mol.write('smi').split()[:1]
+        records.append(dict(title=mol.title[:256], formula=mol.formula[:256], block=block,
+                            coords=coords, dim=mol.dim, smiles=smiles[0] if smiles else None))
     with open(output, 'w', encoding='utf-8') as handle:
         json.dump(records, handle)
 else:
     with open(source, encoding='utf-8') as handle:
-        mol = pybel.readstring('mol', handle.read())
+        data = json.load(handle)
+    mol = pybel.readstring('mol', data['block'])
+    if data['coords'] and len(data['coords']) == len(mol.atoms):
+        for atom, position in zip(mol.atoms, data['coords']):
+            atom.OBAtom.SetVector(*position)
     mol.write(fmt, output, overwrite=True)
