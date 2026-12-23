@@ -41,7 +41,7 @@ OBABEL_AVAILABLE = None
 pybel = SimpleNamespace(informats={}, outformats={})
 
 PLUGIN_NAME = "OpenBabel Conversion Tool"
-PLUGIN_VERSION = "2026.11.03"
+PLUGIN_VERSION = "2026.12.24"
 PLUGIN_LICENSE = "GPL-2.0-or-later"
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
@@ -62,6 +62,8 @@ HOST_SDF_SELECTOR_VERSION = (4, 11, 0)
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_MOLECULES = 500
 MAX_ATOMS = 10000
+# Larger drawings and line notations are not embedded: it would block the window.
+MAX_EMBED_ATOMS = 300
 CONVERSION_TIMEOUT_MS = 30000
 _FORMAT_SCRIPT = Path(__file__).with_name("_formats_worker.py").read_text(encoding="utf-8")
 
@@ -244,8 +246,62 @@ def _read_molecules(file_path, file_fmt, parent):
             raise ValueError('Converted data is too large.')
         records = json.loads(raw)
         return [SimpleNamespace(title=r['title'], formula=r['formula'],
-                                write=lambda fmt, block=r['block']: block)
+                                write=lambda fmt, block=r['block']: block,
+                                coords=r['coords'], dim=r['dim'], smiles=r['smiles'])
                 for r in records]
+
+
+def _set_positions(rd_mol, coords):
+    """Put back the decimals that the MOL block cut off."""
+    if coords and rd_mol.GetNumConformers() and len(coords) == rd_mol.GetNumAtoms():
+        conformer = rd_mol.GetConformer()
+        for index, position in enumerate(coords):
+            conformer.SetAtomPosition(index, position)
+
+
+def _missing_hydrogens(rd_mol):
+    return sum(atom.GetTotalNumHs() for atom in rd_mol.GetAtoms())
+
+
+def _embed(rd_mol):
+    """(molecule with hydrogens and generated 3D coordinates, or None)."""
+    if rd_mol.GetNumAtoms() > MAX_EMBED_ATOMS:
+        return None
+    embedded = Chem.AddHs(rd_mol)
+    if AllChem.EmbedMolecule(embedded, randomSeed=42) != 0:
+        return None
+    return embedded
+
+
+def _build_molecule(source, mol_block):
+    """(RDKit molecule or None, note for the status bar, True for a generated 3D structure).
+
+    A line notation has no coordinates and a drawing has no depth and usually no
+    hydrogens; neither may pass as a 3D structure. A flat structure that has all
+    its hydrogens can be a real planar geometry and stays as it is.
+    """
+    flat = source.dim == 2
+    empty = source.smiles is not None
+    rd_mol = Chem.MolFromSmiles(source.smiles) if empty else None
+    if rd_mol is None:
+        rd_mol = Chem.MolFromMolBlock(mol_block, removeHs=False, sanitize=True)
+    if rd_mol is None:
+        return None, "", False
+    missing = _missing_hydrogens(rd_mol)
+    if empty or (flat and missing):
+        origin = "no coordinates" if empty else "a 2D drawing"
+        embedded = _embed(rd_mol)
+        if embedded is not None:
+            return embedded, (
+                f"the file holds {origin}: a 3D structure was generated, {missing} "
+                "hydrogen(s) added, not optimized"
+            ), True
+        AllChem.Compute2DCoords(rd_mol)
+        return rd_mol, f"the file holds {origin}; no 3D structure could be generated", False
+    _set_positions(rd_mol, source.coords)
+    if missing:
+        return rd_mol, f"{missing} hydrogen(s) are missing in the file", False
+    return rd_mol, "the coordinates are flat (2D)" if flat else "", False
 
 
 def _host_version():
@@ -379,7 +435,7 @@ def open_file_with_openbabel(file_path, context):
             )
             return
 
-        rd_mol = Chem.MolFromMolBlock(mol_block, removeHs=False, sanitize=True)
+        rd_mol, note, generated = _build_molecule(selected_mol, mol_block)
 
         if rd_mol:
             # Post-processing similar to native loader
@@ -391,11 +447,16 @@ def open_file_with_openbabel(file_path, context):
             if rd_mol.GetNumConformers() > 0:
                 AllChem.WedgeMolBonds(rd_mol, rd_mol.GetConformer())
 
-            # Load into Main Window
+            # Replace the whole document, as the host's own loaders do: the old
+            # drawing and constraints do not belong to the new molecule.
+            if not mw.state_manager.check_unsaved_changes():
+                context.show_status_message("Import cancelled.", 3000)
+                return
+            mw.edit_actions_manager.clear_all(skip_check=True)
             context.current_molecule = rd_mol
-
-            # Push to undo stack
-            context.push_undo_checkpoint()
+            mw.set_atom_id_to_rdkit_idx_map({})
+            if generated:
+                mw.compute_manager.last_successful_optimization_method = "Unoptimized"
 
             # Update View
             # We need to manually reset camera or ensure view is updated
@@ -419,13 +480,17 @@ def open_file_with_openbabel(file_path, context):
             except Exception as e:
                 logging.warning("[%s] Failed to switch to 3D mode: %s", PLUGIN_NAME, e)
 
-            context.show_status_message(f"Loaded {file_path} via OpenBabel", 3000)
+            context.show_status_message(
+                f"Loaded {file_path} via OpenBabel" + (f" ({note})" if note else ""),
+                10000 if note else 3000,
+            )
 
             # Set current file path so "Save" works and title updates
             if hasattr(mw, "init_manager") and hasattr(
                 mw.init_manager, "current_file_path"
             ):
                 mw.init_manager.current_file_path = file_path
+            mw.edit_actions_manager.reset_history()
             if hasattr(mw, "state_manager") and hasattr(
                 mw.state_manager, "has_unsaved_changes"
             ):
@@ -507,11 +572,15 @@ def export_with_openbabel(context):
             )
             return
 
+        coords = None
+        if mol.GetNumConformers():
+            coords = mol.GetConformer().GetPositions().tolist()
+
         with tempfile.TemporaryDirectory(prefix='moleditpy-obabel-') as directory:
-            source = os.path.join(directory, 'input.mol')
+            source = os.path.join(directory, 'input.json')
             output = os.path.join(directory, 'output.' + fmt)
             with open(source, 'w', encoding='utf-8') as handle:
-                handle.write(mol_block)
+                json.dump({'block': mol_block, 'coords': coords}, handle)
             _run_conversion(_CONVERSION_SCRIPT, ['export', fmt, source, output], mw)
             if os.path.getsize(output) > MAX_FILE_BYTES:
                 raise ValueError('Exported data exceeds 32 MiB.')

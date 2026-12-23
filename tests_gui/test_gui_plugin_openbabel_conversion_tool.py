@@ -213,12 +213,14 @@ with open(sys.argv[1], 'w', encoding='utf-8') as handle:
         def convert(script, args, parent):
             paths.extend(args[2:])
             assert Path(args[2]).read_bytes() == source.read_bytes()
-            Path(args[3]).write_text(json.dumps([dict(title='water', formula='O', block='MOL')]))
+            Path(args[3]).write_text(json.dumps([dict(title='water', formula='O', block='MOL',
+                                                       coords=[[0, 0, 0]], dim=3, smiles=None)]))
         monkeypatch.setattr(_openbabel.pybel, 'informats', {'xyz': 'XYZ'})
         monkeypatch.setattr(_openbabel, '_run_conversion', convert)
         mols = _openbabel._read_molecules(str(source), 'xyz', None)
         assert mols[0].write('mol') == 'MOL'
         assert mols[0].title == 'water'
+        assert mols[0].coords == [[0, 0, 0]] and mols[0].dim == 3
         assert all(not Path(path).exists() for path in paths)
 
     def test_child_atom_and_record_limits(self, qapp, tmp_path, monkeypatch):
